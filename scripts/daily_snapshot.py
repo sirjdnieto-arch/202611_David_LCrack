@@ -24,12 +24,8 @@ from signal_engine import scan_ticker, psm_bars
 
 STATE_FILE = ROOT / 'snapshots' / 'alertas_enviadas.json'
 PREFIX = "🧠 L'CRACK V4 · 202611"
-KINDS = {
-    'DIV_ALCISTA': '🟠 DIVERGENCIA ALCISTA',
-    'DIV_FANTASMA': '🟠👻 DIVERGENCIA PROVISIONAL',
-    'CUNA_ROTA': '▲ CUÑA BAJISTA ROTA',
-    'PSM_LAA': '🟣 NUEVA LAA',
-}
+from extra_signals import SIGNAL_LABELS
+KINDS = {k:v for k,v in SIGNAL_LABELS.items() if k!='PSM_AA'}
 
 
 
@@ -142,7 +138,7 @@ def run(dry_run=False, tickers=None):
                 print(f'[{n}/{len(tickers)}] {ticker}: línea base {last_complete}',flush=True)
                 continue
             latest_events=[e for e in r['events']
-                           if watermark<e['date']<=last_complete]
+                           if e['type'] in KINDS and watermark<e['date']<=last_complete]
             for e in latest_events:
                 key='|'.join([ticker,e['type'],e['date']])
                 if key in sent:
