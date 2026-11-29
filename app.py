@@ -40,6 +40,7 @@ from indicators import (
 from config import ALL_TICKERS, TICKER_NAMES, GRUPOS
 from signal_engine import scan_ticker, fetch_daily, latest_signal, psm_bars, detectar as detectar_cunas_v3
 
+from extra_signals import SIGNAL_LABELS, andean, nadaraya
 import yfinance as yf
 
 INTERVAL_CONFIG = {
@@ -204,15 +205,14 @@ def cached_dashboard(tickers_tuple: tuple):
             row={'Ticker':ticker, 'Nombre':TICKER_NAMES.get(ticker,ticker),
                  'PSM':r['state'], 'Barras':psm_bars(r['state']),
                  'Ultimo cierre':r['last_date']}
-            kinds=[('DIV_ALCISTA','🟠 Divergencia'),('DIV_FANTASMA','🟠👻 Fantasma'),
-                   ('CUNA_ROTA','▲ Cuña'),('PSM_LAA','🟣 LAA')]
+            kinds=list(SIGNAL_LABELS.items())
             ages=[]; confirmed=[]
             for kind,label in kinds:
                 e=latest_signal(r['events'],kind,25)
                 row[label]=f"{e['age']}v · {e['date'][5:]}" if e else '—'
                 if e:
                     ages.append(e['age'])
-                    if kind!='DIV_FANTASMA': confirmed.append(e['age'])
+                    confirmed.append(e['age'])
             row['Ultima confirmada']=min(confirmed) if confirmed else 100000
             row['Ultima visible']=min(ages) if ages else 100000
             row['Coincidencias']=len(confirmed)
@@ -227,6 +227,7 @@ def cached_chart_data(ticker: str, interval_key: str = "1D") -> dict:
     df = fetch_daily(ticker) if interval_key == "1D" else download_ohlcv(ticker, interval_key)
     if df.empty or len(df) < 60: return {}
     scan = scan_ticker(ticker, df=df) if interval_key == "1D" else None
+    if scan is not None: df=scan['df']
     # Geometría V3 original para dibujar directrices. No cambia las señales.
     # Se calcula únicamente al abrir un gráfico diario (bajo caché).
     figuras_cunas = []
@@ -250,7 +251,7 @@ def cached_chart_data(ticker: str, interval_key: str = "1D") -> dict:
     pvi_ema   = pvi_s.ewm(span=25, adjust=False).mean()
     vol_ma    = volume.rolling(20).mean()
     macd_obj  = MACD(close=close, window_fast=12, window_slow=26, window_sign=9)
-    rsi_s     = RSIIndicator(close=close, window=14).rsi()
+    rsi_s     = scan['rsi'] if scan is not None else RSIIndicator(close=close, window=14).rsi()
     stoch_k, stoch_d = calc_stochastic_full(high, low, close, k_period=18, k_smooth=5, d_period=9)
 
     return dict(
@@ -379,7 +380,7 @@ def build_signals(data: dict) -> list:
     scan=data.get('scan')
     if scan:
         state=scan['state']
-        sigs.append(sig(f"PSM {state}",state in ('AAA','LAA'),
+        sigs.append(sig(f"PSM {state}",state in ('AAA','BAA','LAA'),
                         neutral=(state.startswith('L') and state!='LAA')))
     sigs.append(sig(f"PVI {'>' if pvi_s.iloc[-1] >= pvi_ema.iloc[-1] else '<'} EMA25",
                     pvi_s.iloc[-1] >= pvi_ema.iloc[-1]))
@@ -451,7 +452,7 @@ def build_figure(data: dict, ticker: str, n_candles: int = 200) -> bytes:
         div_baj_xs = []
         fant_xs = [x for e,x in shown if e['type']=='DIV_FANTASMA']
         wedge_xs = [x for e,x in shown if e['type']=='CUNA_ROTA']
-        laa_xs = [x for e,x in shown if e['type']=='PSM_LAA']
+        laa_xs = [x for e,x in shown if e['type']=='PSM_AA']
     else:
         div_alc_xs, div_baj_xs, fant_xs, wedge_xs, laa_xs = [], [], [], [], []
         if div_df is not None:
@@ -460,13 +461,13 @@ def build_figure(data: dict, ticker: str, n_candles: int = 200) -> bytes:
                 if dt=='alcista': div_alc_xs.append(xi)
                 elif dt=='bajista': div_baj_xs.append(xi)
 
-    # 10 paneles; nuevo modulo PSM entre RSI y ADX.
-    fig = plt.figure(figsize=(14, 24), facecolor=STYLE['bg'])
-    heights = [5,1.2,1.6,0.9,2,2.2,1.4,1.6,1.8,1.6]
-    gs=gridspec.GridSpec(10,1,figure=fig,height_ratios=heights,hspace=0.37)
+    # 12 paneles: Andean bajo RSI y precio con NW al final.
+    fig = plt.figure(figsize=(14, 31), facecolor=STYLE['bg'])
+    heights = [5,1.2,1.6,1.8,0.9,2,2.2,1.4,1.6,1.8,1.6,5]
+    gs=gridspec.GridSpec(12,1,figure=fig,height_ratios=heights,hspace=0.37)
     fig.subplots_adjust(left=0.07,right=0.97,top=0.95,bottom=0.04)
-    axes=[fig.add_subplot(gs[i]) for i in range(10)]
-    for i in range(1,10): axes[i].tick_params(labelbottom=False)
+    axes=[fig.add_subplot(gs[i]) for i in range(12)]
+    for i in range(1,12): axes[i].tick_params(labelbottom=False)
 
     last_p  = close.iloc[-1]; prev_p = close.iloc[-2]
     chg     = last_p - prev_p; pct_chg = chg / prev_p * 100
@@ -546,7 +547,7 @@ def build_figure(data: dict, ticker: str, n_candles: int = 200) -> bytes:
             ax0.scatter(xi, low_arr[xi] * 0.975, marker='^', s=125,
                         color='#b9ff35', edgecolors='#10251a',
                         linewidths=1.0, zorder=13)
-    # LAA: morado habitual, aumento moderado de tamaño.
+    # AA: entrada en AAA / BAA / LAA.
     for xi in laa_xs:
         if np.isfinite(low_arr[xi]):
             ax0.scatter(xi, low_arr[xi] * 0.985, marker='o', s=76,
@@ -555,7 +556,7 @@ def build_figure(data: dict, ticker: str, n_candles: int = 200) -> bytes:
     ax0.set_xlim(-1,len(idx))
     ax0.legend(loc='upper left',fontsize=8,frameon=False,labelcolor='linecolor')
     panel_style(ax0,ylabel="Precio")
-    ax0.set_title('Precio · McGinley 25 / MIX35 · EMA 200 · 🟠 DIV · ▲ Cuña · 🟣 LAA',fontsize=9,color=STYLE['muted'],loc='right',pad=4)
+    ax0.set_title('Precio · McGinley 25 / MIX35 · EMA 200 · 🟠 DIV · ▲ Cuña · 🟣 AA',fontsize=9,color=STYLE['muted'],loc='right',pad=4)
     format_xaxis(ax0,idx); ax0.tick_params(labelbottom=True,bottom=True)
     ax0.spines["bottom"].set_linewidth(1.2); ax0.spines["bottom"].set_edgecolor("#ffffff")
 
@@ -590,10 +591,28 @@ def build_figure(data: dict, ticker: str, n_candles: int = 200) -> bytes:
             ax2.axvline(xi,color=STYLE["bear"],lw=0.6,ls=":",alpha=0.5)
     ax2.set_ylim(0,100); ax2.yaxis.set_ticks([30,50,70])
     panel_style(ax2,ylabel="RSI",yticks=3)
-    ax2.set_title("RSI 14  ·  ▲ div alcista  ▼ div bajista",fontsize=9,color=STYLE["muted"],loc="right",pad=4)
+    ax2.set_title("RSI 14 · naranja: divergencia · ▲ salida <30 · ▼ salida >70",fontsize=9,color=STYLE["muted"],loc="right",pad=4)
+
+    ad=scan['andean'] if scan is not None else andean(df)
+    axa=axes[3]
+    for col,label,color in [('bull','Bull','#089981'),('bear','Bear','#f23645'),('signal','Signal','#ff9800')]:
+        axa.plot(xs,sv(ad[col],idx),color=color,lw=1.5,label=label)
+    axa.legend(loc='upper left',fontsize=7,frameon=False,labelcolor='linecolor')
+    panel_style(axa,ylabel='Andean')
+    axa.set_title('Andean 50/9 · Bear cruza Signal · A verde compra / roja venta',fontsize=9,color=STYLE['muted'],loc='right')
+    if scan is not None:
+        for e,xi in shown:
+            if e['type'] in ('ANDEAN_COMPRA','ANDEAN_VENTA'):
+                buy=e['type']=='ANDEAN_COMPRA'
+                ax0.annotate('A',(xi,df_plot.Low.iloc[xi] if buy else df_plot.High.iloc[xi]),
+                             xytext=(0,-18 if buy else 10),textcoords='offset points',
+                             ha='center',color='#089981' if buy else '#f23645',fontsize=9,fontweight='bold')
+            if e['type'] in ('RSI_COMPRA','RSI_VENTA'):
+                buy=e['type']=='RSI_COMPRA'
+                ax2.scatter(xi,rsi_v[xi],marker='^' if buy else 'v',color=STYLE['bull'] if buy else STYLE['bear'],s=45,zorder=8)
 
     # PANEL 3 — PSM: tres franjas por sesion, debajo del RSI.
-    axp=axes[3]
+    axp=axes[4]
     if scan is not None:
         psm=scan['psm'].reindex(idx)
         for y,col in enumerate(['P','S','M']):
@@ -618,7 +637,7 @@ def build_figure(data: dict, ticker: str, n_candles: int = 200) -> bytes:
                   fontsize=9,color=STYLE['muted'],loc='right',pad=3)
 
     # PANEL 3 — ADX + AO
-    ax3=axes[4]; ax3r=ax3.twinx()
+    ax3=axes[5]; ax3r=ax3.twinx()
     ao_v=sv(ao_s,idx); ao_p=np.roll(ao_v,1); ao_p[0]=ao_v[0]
     ao_c=[STYLE["ao_up"] if ao_v[i]>=ao_p[i] else STYLE["ao_dn"] for i in range(len(ao_v))]
     ax3r.bar(xs,ao_v,color=ao_c,alpha=0.7,width=0.8,zorder=2)
@@ -635,7 +654,7 @@ def build_figure(data: dict, ticker: str, n_candles: int = 200) -> bytes:
     ax3.set_title("ADX  ·  +DI / -DI  ·  Awesome Oscillator",fontsize=9,color=STYLE["muted"],loc="right",pad=4)
 
     # PANEL 4 — Koncorde
-    ax4=axes[5]
+    ax4=axes[6]
     if not konc.empty:
         for key,col in [("verde",STYLE["verde"]),("marron",STYLE["marron"]),("azul",STYLE["azul"])]:
             v=sv(konc[key],idx)
@@ -649,7 +668,7 @@ def build_figure(data: dict, ticker: str, n_candles: int = 200) -> bytes:
     ax4.set_title("Blai5 Koncorde  ·  Verde / Marrón / Azul / Media",fontsize=9,color=STYLE["muted"],loc="right",pad=4)
 
     # PANEL 5 — BBWP
-    ax5=axes[6]; bbwp_v=sv(bbwp_s,idx)
+    ax5=axes[7]; bbwp_v=sv(bbwp_s,idx)
     ax5.fill_between(xs,bbwp_v,20,where=(~np.isnan(bbwp_v))&(bbwp_v<20),alpha=0.25,color=STYLE["azul"],zorder=1)
     ax5.fill_between(xs,bbwp_v,80,where=(~np.isnan(bbwp_v))&(bbwp_v>80),alpha=0.25,color=STYLE["bear"],zorder=1)
     for i in range(1,len(xs)):
@@ -665,7 +684,7 @@ def build_figure(data: dict, ticker: str, n_candles: int = 200) -> bytes:
     ax5.set_title("BBWP 13/252  ·  compresión<20  ·  expansión>80",fontsize=9,color=STYLE["muted"],loc="right",pad=4)
 
     # PANEL 6 — PVI
-    ax6=axes[7]; pvi_v=sv(pvi_s,idx); pvi_e=sv(pvi_ema,idx)
+    ax6=axes[8]; pvi_v=sv(pvi_s,idx); pvi_e=sv(pvi_ema,idx)
     ax6.fill_between(xs,pvi_v,pvi_e,where=(pvi_v>=pvi_e),alpha=0.18,color=STYLE["bull"])
     ax6.fill_between(xs,pvi_v,pvi_e,where=(pvi_v<pvi_e), alpha=0.18,color=STYLE["bear"])
     ax6.plot(xs,pvi_v,color=STYLE["pvi"],    lw=1.4,label="PVI")
@@ -675,7 +694,7 @@ def build_figure(data: dict, ticker: str, n_candles: int = 200) -> bytes:
     ax6.set_title("PVI  ·  EMA 25",fontsize=9,color=STYLE["muted"],loc="right",pad=4)
 
     # PANEL 7 — MACD
-    ax7=axes[8]; hist_v=sv(macd_hist,idx)
+    ax7=axes[9]; hist_v=sv(macd_hist,idx)
     hist_p=np.roll(hist_v,1); hist_p[0]=hist_v[0]
     bar_col=[]
     for i in range(len(hist_v)):
@@ -694,7 +713,7 @@ def build_figure(data: dict, ticker: str, n_candles: int = 200) -> bytes:
     ax7.set_title("MACD  12/26/9",fontsize=9,color=STYLE["muted"],loc="right",pad=4)
 
     # PANEL 8 — ESTOCÁSTICO (18, 5, 9)
-    ax8=axes[9]; sk_v=sv(stoch_k,idx); sd_v=sv(stoch_d,idx)
+    ax8=axes[10]; sk_v=sv(stoch_k,idx); sd_v=sv(stoch_d,idx)
     ax8.fill_between(xs,20,alpha=0.08,color=STYLE["bull"],zorder=0)
     ax8.fill_between(xs,80,alpha=0.08,color=STYLE["bear"],zorder=0)
     ax8.plot(xs,sk_v,color=STYLE["stoch_k"],lw=1.4,label="%K (18,5)",zorder=3)
@@ -712,6 +731,27 @@ def build_figure(data: dict, ticker: str, n_candles: int = 200) -> bytes:
     panel_style(ax8,ylabel="Stoch"); format_xaxis(ax8,idx)
     ax8.tick_params(labelbottom=True)
     ax8.set_title("Estocástico  (18, 5, 9)  ·  ▲ cruce alcista zona 20-40",fontsize=9,color=STYLE["muted"],loc="right",pad=4)
+
+    axnw=axes[11]
+    nw=scan['nw'] if scan is not None else nadaraya(df)
+    for i,(_,row) in enumerate(df_plot.iterrows()):
+        color=STYLE['bull'] if row.Close>=row.Open else STYLE['bear']
+        axnw.plot([i,i],[row.Low,row.High],color=color,lw=.8)
+        axnw.add_patch(plt.Rectangle((i-.4,min(row.Open,row.Close)),.8,max(abs(row.Close-row.Open),.001),color=color))
+    axnw.plot(xs,sv(nw.upper,idx),color='#089981',lw=1.2,label='Superior')
+    axnw.plot(xs,sv(nw.lower,idx),color='#f23645',lw=1.2,label='Inferior')
+    if scan is not None:
+        for e,xi in shown:
+            if e['type'] in ('NW_COMPRA','NW_VENTA'):
+                buy=e['type']=='NW_COMPRA'
+                axnw.scatter(xi,df_plot.Low.iloc[xi]*.99 if buy else df_plot.High.iloc[xi]*1.01,
+                             marker='^' if buy else 'v',color='#089981' if buy else '#f23645',s=65,zorder=8)
+    if nw.upper.reindex(idx).isna().all():
+        axnw.text(.5,.5,'Nadaraya requiere 998 velas para formar las bandas',transform=axnw.transAxes,
+                  ha='center',color=STYLE['muted'])
+    panel_style(axnw,ylabel='Precio / NW'); format_xaxis(axnw,idx)
+    axnw.tick_params(labelbottom=True)
+    axnw.set_title('Nadaraya–Watson · sin repintado · h=8 · multiplicador=3',fontsize=9,color=STYLE['muted'],loc='right')
 
     for ax in axes: ax.set_xlim(-1,len(idx))
 
@@ -789,7 +829,7 @@ with st.sidebar:
     solo_boom = st.checkbox("Solo señales activas (opción anterior)",value=False,key="solo_boom")
     st.markdown("---")
     st.markdown("<small style='color:#aaa'>Datos: Yahoo Finance · Caché 1h<br>"
-                "Divergencias V2.1 + cuñas V3 + PSM LAA<br>"
+                "Divergencias V2.1 + cuñas V3 + PSM AA<br>"
                 "SPY > EMA200 como contexto</small>",
                 unsafe_allow_html=True)
 
@@ -810,7 +850,7 @@ tab1, tab2 = st.tabs([
 
 with tab1:
     st.markdown("## 📡 David L'Crack · Radar de señales")
-    st.caption('🟠 Divergencia confirmada · 👻 Provisional · ▲ Cuña rota · 🟣 Nueva LAA · PSM actual (P/S/M)')
+    st.caption('🟠 Divergencia confirmada · ▲ Cuña rota · Andean · RSI 30/70 · Nadaraya sin repintado · 🟣 AA · PSM actual (P/S/M)')
     tickers_tab1=([t.strip().upper() for t in custom_input.splitlines() if t.strip()]
                   if custom_input.strip() else GRUPOS[grupo_sel])
     tickers_tab1=list(dict.fromkeys(tickers_tab1))
@@ -821,14 +861,14 @@ with tab1:
         mostrar_todos=st.checkbox('Incluir sin señal',False,key='radar_all')
     with c3:
         tipos=st.multiselect('Tipo de señal',
-            ['🟠 Divergencia','🟠👻 Fantasma','▲ Cuña','🟣 LAA'],default=[],key='radar_types')
+            list(SIGNAL_LABELS.values()),default=[],key='radar_types')
     if force_refresh_tab1: cached_dashboard.clear()
     with st.spinner(f'Escaneando {len(tickers_tab1)} tickers con motores V2.1 / V3 / PSM...'):
         result,errors=cached_dashboard(tuple(tickers_tab1))
     if result.empty:
         st.warning('Sin cotizaciones procesadas')
     else:
-        cols=['🟠 Divergencia','🟠👻 Fantasma','▲ Cuña','🟣 LAA']
+        cols=list(SIGNAL_LABELS.values())
         frame=result.copy()
         for col in cols:
             frame.loc[frame[col].str.extract(r'^(\d+)')[0].astype(float)>max_age,col]='—'
@@ -837,19 +877,11 @@ with tab1:
         if not mostrar_todos: frame=frame[mask].copy()
         # Prioridad: confirmado reciente; fantasma sólo después.
         def age(row):
-            ages=[]
-            for col in cols[:-1]+cols[-1:]:
-                if col=='🟠👻 Fantasma': continue
-                if row[col]!='—': ages.append(int(row[col].split('v')[0]))
-            if ages: return (0,min(ages))
-            return (1,int(row['🟠👻 Fantasma'].split('v')[0])
-                    if row['🟠👻 Fantasma']!='—' else 9999)
+            ages=[int(row[col].split('v')[0]) for col in cols if row[col]!='—']
+            return min(ages) if ages else 9999
         frame['_order']=frame.apply(age,axis=1)
         frame=frame.sort_values('_order').drop(columns='_order')
-        m1,m2,m3,m4,m5=st.columns(5)
-        m1.metric('Tickers seleccionados',len(tickers_tab1))
-        for col,box in zip(cols,[m2,m3,m4,m5]):
-            box.metric(col,int((frame[col]!='—').sum()))
+        st.metric('Tickers con señales visibles',len(frame))
         display_cols=['Ticker','Nombre']+cols+['Barras']
         st.dataframe(frame[display_cols],width='stretch',hide_index=True,
                      height=min(740,38+35*len(frame)))

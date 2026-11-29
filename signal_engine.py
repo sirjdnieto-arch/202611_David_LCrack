@@ -868,7 +868,7 @@ def psm_direccion_atr(close, atr, factor):
 
 
 def calcular_psm(df):
-    """Estado en cada cierre y solo primeras apariciones LAA."""
+    """Estado en cada cierre y entrada en AA (AAA, BAA o LAA)."""
     c = df['Close'].to_numpy(dtype=float)
     a = df['ATR14_PSM'].to_numpy(dtype=float)
     mix = psm_mix35(c, a)
@@ -883,14 +883,14 @@ def calcular_psm(df):
     estado = np.array([x+y+z if ok else 'XXX'
                        for x,y,z,ok in zip(p,sec,mic,valido)])
     anterior = np.concatenate((['XXX'],estado[:-1]))
-    nueva_laa = ((estado == 'LAA') &
-                 (anterior != 'LAA') & (anterior != 'XXX'))
+    aa = np.isin(estado, ['AAA','BAA','LAA'])
+    nueva_laa = aa & ~np.isin(anterior, ['AAA','BAA','LAA']) & (anterior != 'XXX')
     res = df.copy()
     res['MIX35'] = mix
     res['Pendiente_P_ATR'] = pnd
     res['P'], res['S'], res['M'] = p, sec, mic
     res['ESTADO_PSM'] = estado
-    res['NUEVA_LAA'] = nueva_laa
+    res['NUEVA_AA'] = nueva_laa
     return res
 
 
@@ -948,6 +948,8 @@ def scan_ticker(ticker, df=None):
         df = fetch_daily(ticker)
     elif 'ATR14_PSM' not in df.columns or 'ATR' not in df.columns:
         df = prepare_ohlc(df)
+    from extra_signals import andean, nadaraya, cross_up, cross_down, closed_daily
+    df = closed_daily(df, ticker)
     rsi = calculate_rsi_pine(df['Close'], PARAMS['rsi14_len'])
     atr = calculate_atr_pine(df, PARAMS['atr_len'])
     divs, ghosts = detectar_divergencias_alcistas(df, rsi, atr, PARAMS)
@@ -970,9 +972,6 @@ def scan_ticker(ticker, df=None):
             'rsi_diff': float(e['rsi_diff']),
             'price_atr': float(e['price_atr']),
         })
-    for e in ghosts:
-        add('DIV_FANTASMA', e['signal_idx'], provisional=True,
-            details={'rsi_diff':float(e['rsi_diff'])})
     for e in cunas:
         if e['Tipo']=='CUÑA':
             add('CUNA_ROTA', e['t'], details={
@@ -980,11 +979,17 @@ def scan_ticker(ticker, df=None):
                 'contacts':int(e['Contactos']),
                 'contraction':float(e['Contraccion']),
             })
-    for idx in np.flatnonzero(psm['NUEVA_LAA'].to_numpy(bool)):
-        add('PSM_LAA', idx, details={
+    for idx in np.flatnonzero(psm['NUEVA_AA'].to_numpy(bool)):
+        add('PSM_AA', idx, details={
             'prev_state':str(psm['ESTADO_PSM'].iloc[int(idx)-1])})
+    andean_df=andean(df); nw=nadaraya(df)
+    for kind,mask in [('ANDEAN_COMPRA',andean_df.buy),('ANDEAN_VENTA',andean_df.sell),
+                      ('RSI_COMPRA',cross_up(rsi,30)),('RSI_VENTA',cross_down(rsi,70)),
+                      ('NW_COMPRA',nw.buy),('NW_VENTA',nw.sell)]:
+        for idx in np.flatnonzero(mask.to_numpy(bool)): add(kind,idx)
     events.sort(key=lambda e:(e['index'],e['type']))
     return {'ticker':ticker, 'df':df, 'psm':psm, 'events':events,
+            'andean':andean_df, 'nw':nw, 'rsi':rsi,
             'state':str(psm['ESTADO_PSM'].iloc[-1]),
             'last_date':df.index[-1].strftime('%Y-%m-%d')}
 
